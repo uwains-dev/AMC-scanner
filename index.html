@@ -57,6 +57,9 @@
       font-size: 13px;
       text-shadow: 1px 1px 2px #000;
     }
+    /* 小さいQR用：中央の点線枠（ここに合わせると拡大して読む） */
+    .qr-center { position: absolute; left: 50%; top: 50%; height: 40%; aspect-ratio: 1; transform: translate(-50%, -50%); border: 2px dashed rgba(255,255,255,0.85); border-radius: 6px; pointer-events: none; box-sizing: border-box; }
+    .qr-center::after { content: '小さいQRはここ'; position: absolute; bottom: -20px; left: 50%; transform: translateX(-50%); white-space: nowrap; color: #fff; font-size: 11px; font-weight: bold; text-shadow: 1px 1px 2px #000; }
     .ocr-guide { position: absolute; left: 10%; width: 80%; border: 3px solid #2ecc71; box-sizing: border-box; box-shadow: 0 0 0 9999px rgba(0,0,0,0.6); pointer-events: none; transition: all 0.3s ease; }
     .ocr-guide::before { content: 'この枠に文字を合わせる'; position: absolute; top: -25px; left: 0; width: 100%; text-align: center; color: #2ecc71; font-weight: bold; font-size: 14px; text-shadow: 1px 1px 2px #000; }
     /* 読み取り成功・読込済みの表示（カメラの上に重ねる） */
@@ -99,12 +102,14 @@
     <button class="btn-switch" onclick="toggleMode()">🔄 切替</button>
     <button id="btn-qrframe" class="btn-switch" onclick="toggleQrFrame()" style="background:#2980b9;">📏 枠:標準</button>
     <button id="btn-frame" class="btn-switch" onclick="toggleFrameSize()" style="display:none; background:#8e44ad;">📏 枠:大</button>
+    <button id="btn-zoom" class="btn-switch" onclick="toggleZoom()" style="display:none; background:#16a085;">🔍 1倍</button>
   </div>
 
   <div class="camera-wrapper">
     <div id="qr-container">
       <video id="qr-video" autoplay playsinline muted></video>
       <div id="qr-guide" class="qr-guide"></div>
+      <div id="qr-center" class="qr-center"></div>
     </div>
     <div id="ocr-container">
       <video id="ocr-video" autoplay playsinline muted></video>
@@ -154,16 +159,36 @@
   //  ・呼び出し元へは従来の data（文字列の配列）に加えて、
   //    items（{ value, format } の配列）も渡す。data だけを見ている呼び出し元はそのまま動く。
   // ============================================================
+  // ============================================================
+  // 2026-11-27 改修：小さいQRと英数字の読み取り精度を上げた
+  //  ・QR は毎フレーム読み方を切り替える（全体を縮小／枠内を等倍／中央を2〜3倍に拡大＋補正）。
+  //    画面中央の点線枠に小さいQRを合わせると、拡大して読むので 7mm 程度のQRも読める。
+  //  ・Android など BarcodeDetector がある端末は、それでもQRを読む（小さいQRに強い）。
+  //    無い端末（iPhone など）は ZXing でもQRを読む。
+  //  ・カメラは連続オートフォーカスにし、ズームできる端末は「🔍 倍率」ボタンを出す（倍率は端末に記憶）。
+  //  ・文字読取は拡大・自動しきい値・余白付け・2種類の画像の読み比べで精度を上げた。
+  //    英数字モードは使う文字を英数字と一部記号に絞り、辞書による補正を切った。
+  //    マスタとの照合は読み間違えやすい文字（O/0, I/1 など）を同じとみなし、編集距離で比べる。
+  //  ・起動時のモードは前回のモードにする（初回は QR・バーコード）。
+  // ============================================================
+  const OCR_ENG_WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_./:#()+&,*';
+
   let scannedValues = [];
   let scannedFormats = [];
   let masterReferenceList = [];
 
   const MODES = [
     { id: 'QR', label: 'QR・バーコード', cls: 'mode-QR' },
-    { id: 'ENG', label: '文字読取 (英数字)', cls: 'mode-ENG', lang: 'eng' },
+    { id: 'ENG', label: '文字読取 (英数字)', cls: 'mode-ENG', lang: 'eng', whitelist: OCR_ENG_WHITELIST },
     { id: 'JPN', label: '文字読取 (日本語)', cls: 'mode-JPN', lang: 'jpn+eng' }
   ];
   let currentModeIndex = 0;
+  // 前回のモードを端末に記憶する（初回・記憶なしは QR・バーコード）
+  const MODE_KEY = 'amcScannerMode';
+  try {
+    const savedMode = MODES.findIndex(m => m.id === localStorage.getItem(MODE_KEY));
+    if (savedMode >= 0) currentModeIndex = savedMode;
+  } catch (e) {}
 
   const FRAME_SIZES = [
     { label: '大', height: 12, top: 44 },
@@ -209,13 +234,38 @@
   const BARCODE_CONFIRM_MS = 2500;   // この時間内に同じ値を2回読めたら登録
   const BARCODE_MAX_WIDTH = 1600;    // 解析する画像の最大幅（速度のため縮小）
   const QR_MAX_WIDTH = 1280;         // QR を読む画像の最大幅
-  const NATIVE_FORMATS = ['code_39', 'code_128', 'codabar', 'ean_13', 'ean_8'];
+  const NATIVE_FORMATS = ['code_39', 'code_128', 'codabar', 'ean_13', 'ean_8', 'qr_code'];
   let nativeDetector = null;
   let zxingReader = null;
   let barcodeReady = false;
   let barcodeBusy = false;
   let lastBarcodeTry = 0;
   const barcodeSeen = new Map();     // 読めた値 → 最後に読めた時刻（確認待ち）
+
+  // 小さいQR用：画面中央を切り出し、拡大・補正してから読む（フレームごとに順番に試す）
+  const QR_CENTER_RATIO = 0.4;       // 中央の切り出し（短い辺に対する割合。画面の点線枠と同じ）
+  const QR_CENTER_MAX_PX = 1200;     // 拡大後の最大サイズ（速度のため）
+  const QR_GUIDE_MAX_WIDTH = 1600;   // 枠内を等倍で読むときの最大幅
+  const QR_PASSES = [
+    { area: 'full' },
+    { area: 'center', scale: 2 },
+    { area: 'guide' },
+    { area: 'center', scale: 2.5, enhance: true },
+    { area: 'center', scale: 3, ratio: 0.3 },
+    { area: 'center', scale: 2, enhance: true }
+  ];
+  let qrPassIndex = 0;
+
+  // カメラのズーム（対応端末のみ。選んだ倍率は端末に記憶）
+  const ZOOM_LEVELS = [1, 2, 3];
+  const ZOOM_KEY = 'amcScannerZoom';
+  let currentZoomIndex = 0;
+  try {
+    const savedZoom = Number(localStorage.getItem(ZOOM_KEY));
+    if (savedZoom >= 0 && savedZoom < ZOOM_LEVELS.length) currentZoomIndex = savedZoom;
+  } catch (e) {}
+  let zoomTrack = null;
+  let zoomCaps = null;
 
   // ============================================================
   // QRの中身を文字列に復号する
@@ -265,7 +315,7 @@
         const hints = new Map();
         hints.set(Z.DecodeHintType.POSSIBLE_FORMATS, [
           Z.BarcodeFormat.CODE_39, Z.BarcodeFormat.CODE_128, Z.BarcodeFormat.CODABAR,
-          Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8
+          Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.QR_CODE
         ]);
         hints.set(Z.DecodeHintType.TRY_HARDER, true);
         zxingReader.setHints(hints);
@@ -321,7 +371,15 @@
       } else {
         found = decodeWithZxing(canvas, ctx);
       }
-      if (found && found.value && found.value.trim() !== '') confirmBarcode(found.value.trim(), found.format);
+      if (found && found.value && found.value.trim() !== '') {
+        if (found.format === 'QR_CODE') {
+          // QR は誤り訂正があるので1回で登録（文字化けした値は捨てて jsQR に任せる）
+          const qv = found.value.replace(/[\r\n]+$/, '');
+          if (!/\uFFFD/.test(qv)) handleCode(qv, 'QR');
+        } else {
+          confirmBarcode(found.value.trim(), found.format);
+        }
+      }
     } catch (e) {
       // 読み取りの失敗は無視して次のフレームへ
     } finally {
@@ -375,7 +433,7 @@
     updateFrameUI();
     updateQrFrameUI();
     initBarcodeReaders();
-    startQrCamera();
+    showMode();
     if (window.opener) window.opener.postMessage({ type: 'SCANNER_READY' }, "*");
   };
 
@@ -391,6 +449,12 @@
     if (prevMode.id === 'QR') stopQrCamera(); else stopOcrCamera();
 
     currentModeIndex = (currentModeIndex + 1) % MODES.length;
+    try { localStorage.setItem(MODE_KEY, MODES[currentModeIndex].id); } catch (e) {}
+    showMode();
+  }
+
+  // 今のモードの画面にしてカメラを起動する（起動時は前回のモード）
+  function showMode() {
     const newMode = MODES[currentModeIndex];
 
     const badge = document.getElementById('mode-badge');
@@ -424,6 +488,125 @@
     if (guide) { guide.style.height = `${size.height}%`; guide.style.top = `${size.top}%`; }
   }
 
+  // ============================================================
+  // QR を1回分読む（フレームごとに読み方を切り替える）
+  //  full  ：画面全体を幅1280に縮めて読む（従来どおり。大きいQR向け）
+  //  guide ：枠内を等倍で読む
+  //  center：中央を切り出して2〜3倍に拡大して読む（小さいQR向け）
+  //          enhance はコントラストを広げて輪郭をくっきりさせる（かすれ・ぼやけ対策）
+  // ============================================================
+  function scanQrPass(video, canvas) {
+    const pass = QR_PASSES[qrPassIndex];
+    qrPassIndex = (qrPassIndex + 1) % QR_PASSES.length;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    let sx = 0, sy = 0, sw = vw, sh = vh, scale;
+    if (pass.area === 'full') {
+      scale = Math.min(1, QR_MAX_WIDTH / vw);
+    } else if (pass.area === 'guide') {
+      const frame = QR_FRAMES[currentQrFrameIndex];
+      sw = Math.round(vw * frame.width / 100);
+      sh = Math.min(vh, Math.round(sw / frame.ratio));
+      sx = Math.round((vw - sw) / 2);
+      sy = Math.round((vh - sh) / 2);
+      scale = Math.min(1, QR_GUIDE_MAX_WIDTH / sw);
+    } else {
+      const side = Math.round(Math.min(vw, vh) * (pass.ratio || QR_CENTER_RATIO));
+      sw = side;
+      sh = side;
+      sx = Math.round((vw - side) / 2);
+      sy = Math.round((vh - side) / 2);
+      scale = Math.min(pass.scale, QR_CENTER_MAX_PX / side);
+    }
+    canvas.width = Math.max(1, Math.round(sw * scale));
+    canvas.height = Math.max(1, Math.round(sh * scale));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    if (pass.enhance) enhanceForQr(imageData);
+    return jsQR(imageData.data, canvas.width, canvas.height, { inversionAttempts: "dontInvert" });
+  }
+
+  // グレーにしてコントラストを広げ（明暗の2%ずつを切って0〜255へ）、輪郭を強調する
+  function enhanceForQr(imageData) {
+    const d = imageData.data, w = imageData.width, h = imageData.height, n = w * h;
+    const g = new Uint8ClampedArray(n);
+    const hist = new Uint32Array(256);
+    for (let i = 0, j = 0; j < n; i += 4, j++) {
+      const v = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+      g[j] = v;
+      hist[v]++;
+    }
+    const cut = n * 0.02;
+    let lo = 0, hi = 255, acc = 0;
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > cut) { lo = v; break; } }
+    acc = 0;
+    for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > cut) { hi = v; break; } }
+    const range = Math.max(1, hi - lo);
+    const s = new Uint8ClampedArray(n);
+    for (let j = 0; j < n; j++) s[j] = (g[j] - lo) * 255 / range;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const j = y * w + x;
+        let v = s[j];
+        if (x > 0 && y > 0 && x < w - 1 && y < h - 1) {
+          const avg = (s[j - 1] + s[j + 1] + s[j - w] + s[j + w]) / 4;
+          v = v + 2 * (v - avg);
+        }
+        const k = j * 4;
+        d[k] = d[k + 1] = d[k + 2] = v;
+      }
+    }
+  }
+
+  // ============================================================
+  // カメラの調整：ピントを連続オートフォーカスにし、ズームできる端末ではズームボタンを出す
+  //  ・選んだズーム倍率は端末に記憶する（QR・文字読取で共通）
+  //  ・ズームに対応していない端末（iPhone の多くなど）ではボタンを出さない
+  // ============================================================
+  async function tuneCamera(stream) {
+    zoomTrack = null;
+    zoomCaps = null;
+    const track = stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+    if (!track || typeof track.getCapabilities !== 'function') { updateZoomUI(); return; }
+    let caps = {};
+    try { caps = track.getCapabilities() || {}; } catch (e) {}
+    if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+      try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+    }
+    if (caps.zoom && caps.zoom.max > 1) {
+      zoomTrack = track;
+      zoomCaps = caps.zoom;
+      await applyZoom();
+    }
+    updateZoomUI();
+  }
+
+  function currentZoomValue() {
+    if (!zoomCaps) return 1;
+    return Math.max(zoomCaps.min || 1, Math.min(zoomCaps.max, ZOOM_LEVELS[currentZoomIndex]));
+  }
+
+  async function applyZoom() {
+    if (!zoomTrack || zoomTrack.readyState !== 'live') return;
+    try { await zoomTrack.applyConstraints({ advanced: [{ zoom: currentZoomValue() }] }); } catch (e) {}
+  }
+
+  function toggleZoom() {
+    currentZoomIndex = (currentZoomIndex + 1) % ZOOM_LEVELS.length;
+    try { localStorage.setItem(ZOOM_KEY, String(currentZoomIndex)); } catch (e) {}
+    applyZoom();
+    updateZoomUI();
+  }
+
+  function updateZoomUI() {
+    const btn = document.getElementById('btn-zoom');
+    if (!btn) return;
+    btn.style.display = zoomTrack ? 'inline-block' : 'none';
+    btn.innerText = `🔍 ${Math.round(currentZoomValue() * 10) / 10}倍`;
+  }
+
   async function startQrCamera() {
     const video = document.getElementById('qr-video');
     const canvas = document.getElementById('qr-canvas');
@@ -445,6 +628,7 @@
 
     video.srcObject = qrStream;
     video.play();
+    tuneCamera(qrStream);
 
     let lastScanTime = 0;
     function scanLoop(timestamp) {
@@ -453,13 +637,7 @@
       if (timestamp - lastScanTime < 66) return;
       lastScanTime = timestamp;
       if (video.readyState < video.HAVE_ENOUGH_DATA) return;
-      const qs = Math.min(1, QR_MAX_WIDTH / video.videoWidth);
-      canvas.width = Math.round(video.videoWidth * qs);
-      canvas.height = Math.round(video.videoHeight * qs);
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const code = jsQR(imageData.data, canvas.width, canvas.height, { inversionAttempts: "dontInvert" });
+      const code = scanQrPass(video, canvas);
       if (!code) {
         // QR が無いフレームでは、間隔をあけて1次元バーコードを試す
         if (timestamp - lastBarcodeTry >= BARCODE_INTERVAL_MS) {
@@ -485,12 +663,12 @@
   async function startOcrCamera() {
     try {
       ocrStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { exact: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        video: { facingMode: { exact: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }
       });
     } catch(e) {
       try {
         ocrStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } }
+          video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 } }
         });
       } catch(e2) {
         alert("カメラの起動に失敗しました。カメラの権限やブラウザの設定を確認してください。");
@@ -498,6 +676,7 @@
       }
     }
     document.getElementById('ocr-video').srcObject = ocrStream;
+    tuneCamera(ocrStream);
   }
 
   function stopOcrCamera() {
@@ -505,71 +684,207 @@
     document.getElementById('ocr-video').srcObject = null;
   }
 
+  // ============================================================
+  // OCR結果をマスタ（呼び出し元から渡された一覧）の候補に寄せる
+  //  ・空白を除き大文字にして、完全一致・部分一致なら候補を返す（従来どおり）
+  //  ・読み間違えやすい文字（O/0, I/L/1, Z/2, S/5, B/8）を同じ文字とみなして比べる
+  //  ・それでも無ければ、似ている度合い（編集距離）が一番高い候補を返す（5割以上のとき）
+  // ============================================================
+  const OCR_CONFUSABLE = { O: '0', Q: '0', I: '1', L: '1', '|': '1', Z: '2', S: '5', B: '8' };
+
+  function normalizeOcr(s) {
+    return String(s).replace(/[\s　]/g, '').toUpperCase().replace(/[OQILZSB|]/g, c => OCR_CONFUSABLE[c]);
+  }
+
+  function editDistance(a, b) {
+    if (a === b) return 0;
+    if (!a.length) return b.length;
+    if (!b.length) return a.length;
+    let prev = new Array(b.length + 1);
+    for (let j = 0; j <= b.length; j++) prev[j] = j;
+    for (let i = 1; i <= a.length; i++) {
+      const cur = [i];
+      for (let j = 1; j <= b.length; j++) {
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+      prev = cur;
+    }
+    return prev[b.length];
+  }
+
   function findBestMatch(ocrText) {
     if (!masterReferenceList || masterReferenceList.length === 0) return ocrText;
     const cleanOcr = ocrText.replace(/[\s　]/g, '').toUpperCase();
     if (!cleanOcr) return ocrText;
+    const normOcr = normalizeOcr(cleanOcr);
     let bestMatch = ocrText;
     let maxScore = 0;
     for (let item of masterReferenceList) {
+      item = String(item);
       if (item.startsWith('＊')) continue;
       const cleanItem = item.replace(/[\s　]/g, '').toUpperCase();
+      if (!cleanItem) continue;
       if (cleanItem === cleanOcr || cleanItem.includes(cleanOcr) || cleanOcr.includes(cleanItem)) return item;
-      let score = 0;
-      for (let i = 0; i < cleanOcr.length; i++) { if (cleanItem.includes(cleanOcr[i])) score++; }
-      let ratio = score / Math.max(cleanOcr.length, cleanItem.length);
-      if (ratio > maxScore && ratio > 0.4) { maxScore = ratio; bestMatch = item; }
+      const normItem = normalizeOcr(cleanItem);
+      if (normItem === normOcr) return item;
+      const ratio = 1 - editDistance(normOcr, normItem) / Math.max(normOcr.length, normItem.length);
+      if (ratio > maxScore && ratio >= 0.5) { maxScore = ratio; bestMatch = item; }
     }
     return bestMatch;
   }
 
-  async function captureAndOcr() {
-    const video = document.getElementById('ocr-video');
-    const canvas = document.getElementById('ocr-canvas');
-    const ctx = canvas.getContext('2d');
-    const statusEl = document.getElementById('ocr-status');
-    const btn = document.getElementById('btn-capture');
-    btn.disabled = true;
-    statusEl.innerText = "画像を解析準備中...";
+  // ============================================================
+  // 文字読取（2026-11-27 精度向上）
+  //  ・枠内を文字の高さに合わせて拡大し、周りに白い余白を付ける（余白があると読みやすい）
+  //  ・明るさのムラに強い自動しきい値（大津の方法）で白黒にする。白抜き文字（暗い地に白文字）は反転する
+  //  ・「白黒」と「グレー（コントラスト強調）」の2枚を読み、確からしさの高い方を採る
+  //  ・英数字モードは使う文字を英数字と一部記号に絞り、辞書による補正を切る（型番・製番向け）
+  //  ・読み取りエンジンは1回作ったら使い回す（2回目以降の撮影が速い）
+  // ============================================================
+  const OCR_TARGET_HEIGHT = 240;   // 切り出した枠をこの高さ（px）程度まで拡大する
+  const OCR_MAX_WIDTH = 3600;      // 拡大後の最大幅（速度のため）
+  const OCR_PAD = 24;              // 周りに付ける白い余白（px）
+  const OCR_GOOD_CONFIDENCE = 85;  // 1枚目がこれ以上の確からしさなら2枚目は読まない
+  const ocrWorkers = {};
+  let ocrActive = false;
+
+  function getOcrWorker(mode) {
+    if (!ocrWorkers[mode.id]) {
+      const config = mode.whitelist ? { load_system_dawg: '0', load_freq_dawg: '0' } : {};
+      ocrWorkers[mode.id] = (async () => {
+        const worker = await Tesseract.createWorker(mode.lang, 1, {
+          logger: m => {
+            if (!ocrActive) return;
+            const statusEl = document.getElementById('ocr-status');
+            if (m.status === 'recognizing text') statusEl.innerText = `文字を抽出中... ${Math.round(m.progress * 100)}%`;
+            else if (m.status && m.status.includes('loading')) statusEl.innerText = `AI辞書ロード中... ${Math.round(m.progress * 100)}%`;
+          }
+        }, config);
+        const params = { tessedit_pageseg_mode: '7', preserve_interword_spaces: '1' };
+        if (mode.whitelist) params.tessedit_char_whitelist = mode.whitelist;
+        await worker.setParameters(params);
+        return worker;
+      })();
+      ocrWorkers[mode.id].catch(() => { delete ocrWorkers[mode.id]; });
+    }
+    return ocrWorkers[mode.id];
+  }
+
+  // 枠内を切り出して拡大し、白い余白付きで2種類の画像（白黒・グレー）を作る
+  function prepareOcrImages(video) {
     const vw = video.videoWidth, vh = video.videoHeight;
     const sizeConfig = FRAME_SIZES[currentFrameIndex];
     const cx = vw * 0.1, cy = vh * (sizeConfig.top / 100);
     const cw = vw * 0.8, ch = vh * (sizeConfig.height / 100);
-    canvas.width = cw * 2; canvas.height = ch * 2;
-    ctx.drawImage(video, cx, cy, cw, ch, 0, 0, canvas.width, canvas.height);
-    let imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    let pixels = imgData.data;
-    for (let i = 0; i < pixels.length; i += 4) {
-      let gray = 0.299 * pixels[i] + 0.587 * pixels[i+1] + 0.114 * pixels[i+2];
-      gray = gray > 140 ? 255 : (gray < 100 ? 0 : gray);
-      pixels[i] = pixels[i+1] = pixels[i+2] = gray;
+    const scale = Math.min(Math.min(4, Math.max(2, OCR_TARGET_HEIGHT / ch)), OCR_MAX_WIDTH / cw);
+    const w = Math.max(1, Math.round(cw * scale)), h = Math.max(1, Math.round(ch * scale));
+
+    const canvas = document.getElementById('ocr-canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(video, cx, cy, cw, ch, 0, 0, w, h);
+    const src = ctx.getImageData(0, 0, w, h).data;
+
+    const n = w * h;
+    const gray = new Uint8ClampedArray(n);
+    const hist = new Uint32Array(256);
+    for (let i = 0, j = 0; j < n; i += 4, j++) {
+      const v = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
+      gray[j] = v;
+      hist[v]++;
     }
-    ctx.putImageData(imgData, 0, 0);
+    // 大津の方法でしきい値を決める
+    let sum = 0;
+    for (let v = 0; v < 256; v++) sum += v * hist[v];
+    let sumB = 0, wB = 0, best = -1, th = 128;
+    for (let tt = 0; tt < 256; tt++) {
+      wB += hist[tt];
+      if (!wB) continue;
+      const wF = n - wB;
+      if (!wF) break;
+      sumB += tt * hist[tt];
+      const mB = sumB / wB, mF = (sum - sumB) / wF;
+      const between = wB * wF * (mB - mF) * (mB - mF);
+      if (between > best) { best = between; th = tt; }
+    }
+    // 暗い画素が過半なら白抜き文字とみなして反転する
+    let dark = 0;
+    for (let j = 0; j < n; j++) if (gray[j] <= th) dark++;
+    const invert = dark > n / 2;
+    // コントラスト強調用（明暗の2%ずつを切って0〜255に広げる）
+    const cut = n * 0.02;
+    let lo = 0, hi = 255, acc = 0;
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > cut) { lo = v; break; } }
+    acc = 0;
+    for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > cut) { hi = v; break; } }
+    const range = Math.max(1, hi - lo);
+
+    const bin = ctx.createImageData(w, h);
+    const gr = ctx.createImageData(w, h);
+    for (let j = 0, k = 0; j < n; j++, k += 4) {
+      let b = gray[j] > th ? 255 : 0;
+      let g = (gray[j] - lo) * 255 / range;
+      g = g < 0 ? 0 : (g > 255 ? 255 : g);
+      if (invert) { b = 255 - b; g = 255 - g; }
+      bin.data[k] = bin.data[k + 1] = bin.data[k + 2] = b; bin.data[k + 3] = 255;
+      gr.data[k] = gr.data[k + 1] = gr.data[k + 2] = g; gr.data[k + 3] = 255;
+    }
+    return [withOcrPadding(bin, w, h), withOcrPadding(gr, w, h)];
+  }
+
+  function withOcrPadding(imageData, w, h) {
+    const c = document.createElement('canvas');
+    c.width = w + OCR_PAD * 2;
+    c.height = h + OCR_PAD * 2;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.putImageData(imageData, OCR_PAD, OCR_PAD);
+    return c;
+  }
+
+  async function captureAndOcr() {
+    const video = document.getElementById('ocr-video');
+    const statusEl = document.getElementById('ocr-status');
+    const btn = document.getElementById('btn-capture');
+    if (!video.videoWidth) { statusEl.innerText = "カメラの準備中です。少し待ってから撮影してください。"; return; }
+    btn.disabled = true;
+    statusEl.innerText = "画像を解析準備中...";
     const mode = MODES[currentModeIndex];
+    ocrActive = true;
     try {
+      const images = prepareOcrImages(video);
       statusEl.innerText = "AIエンジン解析中...";
-      const worker = await Tesseract.createWorker(mode.lang, 1, {
-        logger: m => {
-          if (m.status === 'recognizing text') statusEl.innerText = `文字を抽出中... ${Math.round(m.progress * 100)}%`;
-          else if (m.status.includes('loading')) statusEl.innerText = `AI辞書ロード中... ${Math.round(m.progress * 100)}%`;
-        }
-      });
-      await worker.setParameters({ tessedit_pageseg_mode: 7 });
-      const result = await worker.recognize(canvas);
-      await worker.terminate();
-      let rawText = result.data.text.replace(/\n/g, '').replace(/\s+/g, '').trim();
-      if (rawText) {
-        processScan(findBestMatch(rawText), 'OCR');
+      const worker = await getOcrWorker(mode);
+      let bestText = '', bestConf = -1;
+      for (const img of images) {
+        const result = await worker.recognize(img);
+        const text = result.data.text.replace(/\n/g, '').replace(/\s+/g, '').trim();
+        const conf = Number(result.data.confidence) || 0;
+        if (text && conf > bestConf) { bestText = text; bestConf = conf; }
+        if (bestText && bestConf >= OCR_GOOD_CONFIDENCE) break;
+      }
+      if (bestText) {
+        processScan(findBestMatch(bestText), 'OCR');
         statusEl.innerText = "解析成功！";
       } else {
         statusEl.innerText = "文字が検出できませんでした。";
         playBeep('error');
       }
     } catch(e) {
-      statusEl.innerText = "エラー: " + e.message;
+      statusEl.innerText = "エラー: " + (e && e.message ? e.message : e);
       playBeep('error');
+      // 読み取りエンジンが壊れた可能性があるので、次の撮影で作り直す
+      const p = ocrWorkers[mode.id];
+      delete ocrWorkers[mode.id];
+      if (p) p.then(w => w.terminate()).catch(() => {});
+    } finally {
+      ocrActive = false;
+      btn.disabled = false;
     }
-    btn.disabled = false;
   }
 
   function processScan(val, format) {
